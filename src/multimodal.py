@@ -1,19 +1,17 @@
-"""Chinese-CLIP 多模态检索接口.
+"""Chinese-CLIP 多模态检索 — 仅负责跨模态（至少一端是图片）.
 
     from src.multimodal import MultimodalRetriever
 
     mr = MultimodalRetriever()
-    mr.build()                           # 首次运行：构建索引
+    mr.build()                              # 首次运行：构建索引
 
-    mr.search("早餐怎么样")               # 文本 → 文本
-    mr.search_images("游泳池干净吗")       # 文本 → 图片
-    mr.search_by_image("img.jpg")         # 图片 → 文本
-    mr.stats                              # {'images': 50, 'texts': 200, 'comments_total': 2171}
+    mr.search_images("游泳池干净吗")          # 文本 → 图片
+    mr.search_by_image("img.jpg")            # 图片 → 文本
+    mr.stats                                 # {'images': 50, 'texts': 200, 'comments_total': 2171}
 """
 import os, json, warnings
 from io import BytesIO
-from pathlib import Path
-from typing import Optional, Union
+from typing import Union
 
 import numpy as np
 import pandas as pd
@@ -27,14 +25,7 @@ HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; HotelReview/1.0)"}
 
 
 class MultimodalRetriever:
-    """中文多模态检索引擎.
-
-    Usage:
-        mr = MultimodalRetriever()
-        mr.build(data_dir="data")
-        results = mr.search("早餐怎么样")
-        img_results = mr.search_images("游泳池干净吗")
-    """
+    """中文多模态检索引擎 — 仅跨模态（文本→图片 / 图片→文本）."""
 
     def __init__(self, device: str = "cpu"):
         self.device = device
@@ -60,7 +51,7 @@ class MultimodalRetriever:
     @property
     def processor(self):
         if self._processor is None:
-            _ = self.model  # trigger load
+            _ = self.model
         return self._processor
 
     @property
@@ -73,14 +64,10 @@ class MultimodalRetriever:
     @property
     def comments(self) -> pd.DataFrame:
         if self._comment_df is None:
-            path = "data/hotel_reviews_table.parquet"
-            if os.path.exists(path):
-                self._comment_df = pd.read_parquet(path)
-            elif os.path.exists("data/filtered_comments.parquet"):
-                self._comment_df = pd.read_parquet("data/filtered_comments.parquet")
+            self._comment_df = pd.read_parquet("data/hotel_reviews_table.parquet")
         return self._comment_df
 
-    # ── embedding helpers ──
+    # ── embedding ──
     def _embed_text(self, texts: list[str]) -> np.ndarray:
         inputs = self.processor(
             text=texts, return_tensors="pt", padding=True, truncation=True, max_length=77
@@ -110,23 +97,17 @@ class MultimodalRetriever:
             return Image.open(BytesIO(resp.content)).convert("RGB")
         return Image.open(source).convert("RGB")
 
-    # ── build index ──
-    def build(
-        self,
-        data_dir: str = "data",
-        image_limit: int = 50,
-        text_limit: int = 300,
-    ):
+    # ── build ──
+    def build(self, data_dir: str = "data", image_limit: int = 50, text_limit: int = 300):
         """构建/重建多模态索引."""
         os.makedirs(data_dir, exist_ok=True)
         image_dir = os.path.join(data_dir, "images")
         os.makedirs(image_dir, exist_ok=True)
         df = self.comments
 
-        # ── image index ──
+        # image index
         print(f"Indexing images (limit={image_limit})...")
         img_embs, img_meta, img_ids = [], [], []
-
         for idx, row in df.head(image_limit).iterrows():
             try:
                 urls = json.loads(row["images"])
@@ -138,7 +119,6 @@ class MultimodalRetriever:
                 img = Image.open(BytesIO(resp.content)).convert("RGB")
                 img_id = f"img_{idx}"
                 img.save(os.path.join(image_dir, f"{img_id}.jpg"), quality=85)
-
                 emb = self._embed_image(img)
                 img_embs.append(emb.tolist())
                 img_meta.append({
@@ -156,14 +136,15 @@ class MultimodalRetriever:
             "hotel_images", metadata={"hnsw:space": "cosine"}
         )
         if img_embs:
-            img_coll.upsert(ids=img_ids, embeddings=img_embs, metadatas=img_meta,
-                           documents=[m["comment"] for m in img_meta])
+            img_coll.upsert(
+                ids=img_ids, embeddings=img_embs, metadatas=img_meta,
+                documents=[m["comment"] for m in img_meta],
+            )
         print(f"  Images: {len(img_embs)}")
 
-        # ── text index ──
+        # text index (for image→text search)
         print(f"Indexing texts (limit={text_limit})...")
         txt_embs, txt_meta, txt_ids = [], [], []
-
         for idx, row in df.head(text_limit).iterrows():
             comment = str(row["comment"])[:300]
             if not comment.strip():
@@ -183,14 +164,15 @@ class MultimodalRetriever:
             "hotel_comments", metadata={"hnsw:space": "cosine"}
         )
         if txt_embs:
-            txt_coll.upsert(ids=txt_ids, embeddings=txt_embs, metadatas=txt_meta,
-                           documents=[m["content"] for m in txt_meta])
+            txt_coll.upsert(
+                ids=txt_ids, embeddings=txt_embs, metadatas=txt_meta,
+                documents=[m["content"] for m in txt_meta],
+            )
         print(f"  Texts: {len(txt_embs)}")
-
         print("Build complete.")
 
-    # ── search APIs ──
-    def _format_results(self, results, top_k: int) -> list[dict]:
+    # ── search ──
+    def _dump(self, results, top_k: int) -> list[dict]:
         out = []
         if not results["ids"] or not results["ids"][0]:
             return out
@@ -207,65 +189,35 @@ class MultimodalRetriever:
             })
         return out
 
-    def search(
-        self,
-        query: str,
-        top_k: int = 10,
-    ) -> list[dict]:
-        """文本检索 — 用中文查询搜评论文本."""
-        q_emb = self._embed_text([query])[0].tolist()
-        coll = self.chroma.get_collection("hotel_comments")
-        results = coll.query(query_embeddings=[q_emb], n_results=top_k)
-        return self._format_results(results, top_k)
-
-    def search_images(
-        self,
-        query: str,
-        top_k: int = 5,
-    ) -> list[dict]:
-        """文本 → 图片 — 用中文查询搜相关酒店图片."""
+    def search_images(self, query: str, top_k: int = 5) -> list[dict]:
+        """文本 → 图片."""
         q_emb = self._embed_text([query])[0].tolist()
         coll = self.chroma.get_collection("hotel_images")
-        results = coll.query(query_embeddings=[q_emb], n_results=top_k)
-        return self._format_results(results, top_k)
+        return self._dump(coll.query(query_embeddings=[q_emb], n_results=top_k), top_k)
 
-    def search_by_image(
-        self,
-        image: Union[str, Image.Image],
-        top_k: int = 10,
-    ) -> list[dict]:
-        """图片 → 文本 — 上传图片搜相关评论."""
+    def search_by_image(self, image: Union[str, Image.Image], top_k: int = 10) -> list[dict]:
+        """图片 → 文本."""
         img = self._load_image(image)
         emb = self._embed_image(img).tolist()
         coll = self.chroma.get_collection("hotel_comments")
-        results = coll.query(query_embeddings=[emb], n_results=top_k)
-        return self._format_results(results, top_k)
+        return self._dump(coll.query(query_embeddings=[emb], n_results=top_k), top_k)
 
     @property
     def stats(self) -> dict:
         try:
-            img_coll = self.chroma.get_collection("hotel_images")
-            txt_coll = self.chroma.get_collection("hotel_comments")
             return {
-                "images": img_coll.count(),
-                "texts": txt_coll.count(),
+                "images": self.chroma.get_collection("hotel_images").count(),
+                "texts": self.chroma.get_collection("hotel_comments").count(),
                 "comments_total": len(self.comments),
             }
         except Exception:
             return {"images": 0, "texts": 0, "comments_total": 0}
 
 
-# ── quick test ──
 if __name__ == "__main__":
     mr = MultimodalRetriever()
     print(f"Stats: {mr.stats}")
 
-    # Text search
-    print("\n=== search('早餐怎么样') ===")
-    for r in mr.search("早餐怎么样", top_k=3):
-        print(f"  [{r['similarity']:.3f}] {r['comment'][:80]}...")
-
-    # Cross-modal
     print("\n=== search_images('游泳池') ===")
     for r in mr.search_images("游泳池", top_k=3):
         print(f"  [{r['similarity']:.3f}] {r['comment'][:80]}...")
