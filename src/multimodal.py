@@ -6,8 +6,10 @@
     mr.build()                              # 首次运行：构建索引
 
     mr.search_images("游泳池干净吗")          # 文本 → 图片
+    mr.search_images_batch(["早餐","泳池"])   #   批量版（一次 forward）
     mr.search_by_image("img.jpg")            # 图片 → 文本
-    mr.stats                                 # {'images': 50, 'texts': 200, 'comments_total': 2171}
+    mr.search_by_image_batch(["a.jpg","b.jpg"])  #   批量版
+    mr.stats                                 # {'images': 50, 'texts': 200, ...}
 """
 import os, json, warnings, threading
 from io import BytesIO
@@ -153,33 +155,47 @@ class MultimodalRetriever:
             )
         print(f"  Images: {len(img_embs)}")
 
-        # text index (for image→text search)
+        # text index (for image→text search) — batched
         print(f"Indexing texts (limit={text_limit})...")
-        txt_embs, txt_meta, txt_ids = [], [], []
+        batch_texts, batch_meta, batch_ids = [], [], []
+        txt_embs_all, txt_meta_all, txt_ids_all = [], [], []
+        batch_size = 32
+
         for idx, row in df.head(text_limit).iterrows():
             comment = str(row["comment"])[:300]
             if not comment.strip():
                 continue
-            emb = self._embed_text([comment])[0]
-            txt_embs.append(emb.tolist())
-            txt_meta.append({
+            batch_texts.append(comment)
+            batch_meta.append({
                 "comment_id": str(row.get("_id", idx)),
                 "content": comment,
                 "score": float(row["score"]),
                 "publish_date": str(row.get("publish_date", "")),
                 "room_type": str(row.get("fuzzy_room_type", "")),
             })
-            txt_ids.append(str(row.get("_id", idx)))
+            batch_ids.append(str(row.get("_id", idx)))
+            if len(batch_texts) >= batch_size:
+                embs = self._embed_text(batch_texts)
+                txt_embs_all.extend(embs.tolist())
+                txt_meta_all.extend(batch_meta)
+                txt_ids_all.extend(batch_ids)
+                batch_texts, batch_meta, batch_ids = [], [], []
+        # remaining
+        if batch_texts:
+            embs = self._embed_text(batch_texts)
+            txt_embs_all.extend(embs.tolist())
+            txt_meta_all.extend(batch_meta)
+            txt_ids_all.extend(batch_ids)
 
         txt_coll = self.chroma.get_or_create_collection(
             "hotel_comments", metadata={"hnsw:space": "cosine"}
         )
-        if txt_embs:
+        if txt_embs_all:
             txt_coll.upsert(
-                ids=txt_ids, embeddings=txt_embs, metadatas=txt_meta,
-                documents=[m["content"] for m in txt_meta],
+                ids=txt_ids_all, embeddings=txt_embs_all, metadatas=txt_meta_all,
+                documents=[m["content"] for m in txt_meta_all],
             )
-        print(f"  Texts: {len(txt_embs)}")
+        print(f"  Texts: {len(txt_embs_all)}")
         print("Build complete.")
 
     # ── search ──
@@ -202,16 +218,37 @@ class MultimodalRetriever:
 
     def search_images(self, query: str, top_k: int = 5) -> list[dict]:
         """文本 → 图片."""
-        q_emb = self._embed_text([query])[0].tolist()
+        return self.search_images_batch([query], top_k)[0]
+
+    def search_images_batch(self, queries: list[str], top_k: int = 5) -> list[list[dict]]:
+        """文本 → 图片 (批量). 一次 forward 处理多个 query."""
+        embs = self._embed_text(queries)
         coll = self.chroma.get_collection("hotel_images")
-        return self._dump(coll.query(query_embeddings=[q_emb], n_results=top_k), top_k)
+        return [
+            self._dump(coll.query(query_embeddings=[e.tolist()], n_results=top_k), top_k)
+            for e in embs
+        ]
 
     def search_by_image(self, image: Union[str, Image.Image], top_k: int = 10) -> list[dict]:
         """图片 → 文本."""
-        img = self._load_image(image)
-        emb = self._embed_image(img).tolist()
+        return self.search_by_image_batch([image], top_k)[0]
+
+    def search_by_image_batch(self, images: list[Union[str, Image.Image]], top_k: int = 10) -> list[list[dict]]:
+        """图片 → 文本 (批量). 一次 forward 处理多张图片."""
+        imgs = [self._load_image(img) for img in images]
+        # CLIP processor stacks images into a single batch tensor
+        inputs = self.processor(images=imgs, return_tensors="pt").to(self.device)
+        with torch.no_grad():
+            feats = self.model.get_image_features(**inputs)
+        if hasattr(feats, "pooler_output"):
+            feats = feats.pooler_output
+        feats = feats / feats.norm(dim=-1, keepdim=True)
+        embs = feats.cpu().numpy().astype(np.float32)
         coll = self.chroma.get_collection("hotel_comments")
-        return self._dump(coll.query(query_embeddings=[emb], n_results=top_k), top_k)
+        return [
+            self._dump(coll.query(query_embeddings=[e.tolist()], n_results=top_k), top_k)
+            for e in embs
+        ]
 
     @property
     def stats(self) -> dict:
