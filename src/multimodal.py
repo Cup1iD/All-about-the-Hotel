@@ -1,4 +1,15 @@
-"""Chinese-CLIP 多模态检索接口."""
+"""Chinese-CLIP 多模态检索接口.
+
+    from src.multimodal import MultimodalRetriever
+
+    mr = MultimodalRetriever()
+    mr.build()                           # 首次运行：构建索引
+
+    mr.search("早餐怎么样")               # 文本 → 文本
+    mr.search_images("游泳池干净吗")       # 文本 → 图片
+    mr.search_by_image("img.jpg")         # 图片 → 文本
+    mr.stats                              # {'images': 50, 'texts': 200, 'comments_total': 2171}
+"""
 import os, json, warnings
 from io import BytesIO
 from pathlib import Path
@@ -62,7 +73,7 @@ class MultimodalRetriever:
     @property
     def comments(self) -> pd.DataFrame:
         if self._comment_df is None:
-            path = "data/merged.parquet"
+            path = "data/hotel_reviews_table.parquet"
             if os.path.exists(path):
                 self._comment_df = pd.read_parquet(path)
             elif os.path.exists("data/filtered_comments.parquet"):
