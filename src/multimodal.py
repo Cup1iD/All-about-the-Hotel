@@ -62,11 +62,11 @@ class MultimodalRetriever:
     @property
     def comments(self) -> pd.DataFrame:
         if self._comment_df is None:
-            path = "filtered_comments.parquet"
+            path = "data/merged.parquet"
             if os.path.exists(path):
                 self._comment_df = pd.read_parquet(path)
-            else:
-                self._comment_df = pd.read_csv("filtered_comments.csv")
+            elif os.path.exists("data/filtered_comments.parquet"):
+                self._comment_df = pd.read_parquet("data/filtered_comments.parquet")
         return self._comment_df
 
     # ── embedding helpers ──
