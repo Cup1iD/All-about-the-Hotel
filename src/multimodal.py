@@ -56,7 +56,7 @@ class MultimodalRetriever:
     def chroma(self):
         if self._chroma is None:
             import chromadb
-            self._chroma = chromadb.PersistentClient(path="./data/chromadb_cn")
+            self._chroma = chromadb.PersistentClient(path="./data/vectors")
         return self._chroma
 
     @property
@@ -108,7 +108,7 @@ class MultimodalRetriever:
     ):
         """构建/重建多模态索引."""
         os.makedirs(data_dir, exist_ok=True)
-        image_dir = os.path.join(data_dir, "cn_images")
+        image_dir = os.path.join(data_dir, "images")
         os.makedirs(image_dir, exist_ok=True)
         df = self.comments
 
