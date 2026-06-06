@@ -9,7 +9,7 @@
     mr.search_by_image("img.jpg")            # 图片 → 文本
     mr.stats                                 # {'images': 50, 'texts': 200, 'comments_total': 2171}
 """
-import os, json, warnings
+import os, json, warnings, threading
 from io import BytesIO
 from typing import Union
 
@@ -25,7 +25,10 @@ HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; HotelReview/1.0)"}
 
 
 class MultimodalRetriever:
-    """中文多模态检索引擎 — 仅跨模态（文本→图片 / 图片→文本）."""
+    """中文多模态检索引擎 — 仅跨模态（文本→图片 / 图片→文本）.
+
+    search_images() 和 search_by_image() 支持并发调用，build() 需串行.
+    """
 
     def __init__(self, device: str = "cpu"):
         self.device = device
@@ -33,20 +36,26 @@ class MultimodalRetriever:
         self._processor = None
         self._chroma = None
         self._comment_df = None
+        self._lock = threading.Lock()
 
-    # ── lazy load ──
+    # ── lazy load (thread-safe) ──
     @property
     def model(self):
         if self._model is None:
-            from transformers import ChineseCLIPModel, ChineseCLIPProcessor
-            print("Loading Chinese-CLIP...")
-            self._model = ChineseCLIPModel.from_pretrained(
-                "OFA-Sys/chinese-clip-vit-base-patch16"
-            ).eval().to(self.device)
-            self._processor = ChineseCLIPProcessor.from_pretrained(
-                "OFA-Sys/chinese-clip-vit-base-patch16"
-            )
+            with self._lock:
+                if self._model is None:
+                    self._load_model()
         return self._model
+
+    def _load_model(self):
+        from transformers import ChineseCLIPModel, ChineseCLIPProcessor
+        print("Loading Chinese-CLIP...")
+        self._model = ChineseCLIPModel.from_pretrained(
+            "OFA-Sys/chinese-clip-vit-base-patch16"
+        ).eval().to(self.device)
+        self._processor = ChineseCLIPProcessor.from_pretrained(
+            "OFA-Sys/chinese-clip-vit-base-patch16"
+        )
 
     @property
     def processor(self):
@@ -57,8 +66,10 @@ class MultimodalRetriever:
     @property
     def chroma(self):
         if self._chroma is None:
-            import chromadb
-            self._chroma = chromadb.PersistentClient(path="./data/vectors")
+            with self._lock:
+                if self._chroma is None:
+                    import chromadb
+                    self._chroma = chromadb.PersistentClient(path="./data/vectors")
         return self._chroma
 
     @property
