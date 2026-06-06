@@ -2,7 +2,7 @@ __pycache__/
 *.pyc
 .env
 models/
-data/chromadb_multimodal/
-data/images/
+data/chromadb_cn/
+data/cn_images/
 *.csv
 *.parquet
